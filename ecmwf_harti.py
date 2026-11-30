@@ -29,6 +29,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
+try:
+    import cloud_patch  # noqa: F401  publicare robustă pe GitHub: arbori mari pe bucăți, reîncercări (vezi cloud_patch.py)
+except ImportError:
+    pass
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
@@ -67,6 +71,11 @@ CFG = {
                  "cloud_cover_high", "cape", "visibility", "wind_u_component_200m", "wind_v_component_200m"],
         "log": "ecmwf_harti.log", "task": "Harti ECMWF",
         "max_h": 240,
+        # nivelurile de presiune (pentru sondaj): IFS la 0,25° (datele deschise ECMWF), aceeași rulare; setul de
+        # 9 km nu le are. Sunt la 3 h (la 6 h după +144 h): orele intermediare se interpolează liniar în timp.
+        "ua_ext": {"src": "ecmwf_ifs025", "grid": {"type": "regular", "lon0": -180.0, "lat0": -90.0, "d": 0.25,
+                                                   "nx": 1440, "ny": 721},
+                   "levels": [1000, 925, 850, 700, 600, 500, 400, 300, 200]},
     },
 }
 C = CFG[MODEL]
@@ -298,6 +307,8 @@ def grid(src="main", shape=None):
         if src not in GRIDS:
             if src == "ext":
                 GRIDS[src] = global_grid(shape)
+            elif src == "ua":
+                GRIDS[src] = RegularGrid(C["ua_ext"]["grid"])
             else:
                 GRIDS[src] = RegularGrid(C["grid"]) if C["grid"]["type"] == "regular" else O1280Grid()
         return GRIDS[src]
@@ -524,6 +535,61 @@ def write_hour(tmp, h, f):
                 k0, st, d = enc_field(v, UA_STEP_BY[short])
                 ua["f"]["%s%d" % (short, L)] = {"k0": k0, "st": st, "d": d}
         write_js(os.path.join(tmp, "h%02d_p.js" % h), "ALARO_UA", h, ua)
+
+
+UA_EXT_SRC = {"t": "temperature", "z": "geopotential_height", "u": "wind_u_component",
+              "v": "wind_v_component", "rh": "relative_humidity"}
+
+
+def write_ua_ext(tmp, ref, steps):
+    """nivelurile de presiune din setul separat (C["ua_ext"]): citite la orele sursei, interpolate liniar în timp la
+       fiecare oră a paginii, scrise ca hNN_p.js (același format ca la ICON/ALADIN); întoarce nivelurile scrise"""
+    U = C["ua_ext"]; lv = U["levels"]
+    base = "https://openmeteo.s3.amazonaws.com/data_spatial/%s/" % U["src"]
+    j = json.loads(http(base + ref.strftime("%Y/%m/%d/%H%MZ/") + "meta.json"))
+    if not j.get("completed", True):
+        raise RuntimeError("rularea %s nu e încă completă" % U["src"])
+    have = sorted(int(round((datetime.strptime(v, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc) - ref).total_seconds() / 3600))
+                  for v in j["valid_times"])
+    need = {}
+    for h in steps:
+        a = max([x for x in have if x <= h], default=None); b = min([x for x in have if x >= h], default=None)
+        if a is None or b is None:
+            continue
+        need[h] = (a, b)
+    src_hours = sorted({x for ab in need.values() for x in ab})
+    names = ["%s_%dhPa" % (UA_EXT_SRC[s_], L) for s_ in UA_EXT_SRC for L in lv]
+    url = lambda k: base + ref.strftime("%Y/%m/%d/%H%MZ/") + (ref + timedelta(hours=k)).strftime("%Y-%m-%dT%H%M") + ".om"
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        parts = {k: [ex.submit(read_vars, url(k), c, "ua") for c in chunks(names, 9)] for k in src_hours}
+        F = {}
+        for k in src_hours:
+            d = {}
+            for fut in parts[k]:
+                d.update(fut.result())
+            F[k] = {nm: a[::UA_STEP, ::UA_STEP].astype(np.float32) for nm, a in d.items()}
+    # verificare de bun-simț (grilă, orientare, unități) la primul moment
+    k0 = src_hours[0]
+    z5, t8, rh = F[k0]["geopotential_height_500hPa"], F[k0]["temperature_850hPa"], F[k0]["relative_humidity_850hPa"]
+    if not (4700 < float(np.median(z5)) < 6100 and -45 < float(np.median(t8)) < 35 and 0 <= float(np.median(rh)) <= 101):
+        raise RuntimeError("valori neplauzibile (z500 %.0f m, t850 %.1f °C, rh850 %.0f%%)" % (np.median(z5), np.median(t8), np.median(rh)))
+    for h, (a, b) in need.items():
+        w = 0.0 if a == b else (h - a) / float(b - a)
+        ua = {"h": h, "f": {}}
+        for short, srcn in UA_EXT_SRC.items():
+            for L in lv:
+                nm = "%s_%dhPa" % (srcn, L)
+                v = (1 - w) * F[a][nm] + w * F[b][nm]
+                if short == "rh":
+                    v = np.clip(v, 0, 100)
+                k0_, st, dd = enc_field(v, UA_STEP_BY[short])
+                ua["f"]["%s%d" % (short, L)] = {"k0": k0_, "st": st, "d": dd}
+        write_js(os.path.join(tmp, "h%02d_p.js" % h), "ALARO_UA", h, ua)
+    log.info("niveluri de presiune %s: %d ore sursă, %d ore scrise (interpolate în timp între orele sursei)",
+             U["src"], len(src_hours), len(need))
+    if len(need) < len(steps):
+        log.info("fără niveluri de presiune la +%s h (sursa nu le are)", ",".join(str(h) for h in steps if h not in need))
+    return lv
 
 
 def write_orog(tmp, hgt):
@@ -962,7 +1028,14 @@ def update(force):
             del raw, f
     write_orog(tmp, tr.zf)
     write_meteograms(tmp, mg)
-    meta = {"format": FORMAT, "model": MODEL, "run": run, "hours": steps, "pint": pint, "levels": LEVELS,
+    levels = LEVELS
+    if C.get("ua_ext"):
+        try:
+            levels = write_ua_ext(tmp, ref, steps)
+        except Exception as e:
+            log.warning("nivelurile de presiune (%s) nu sunt disponibile: %s — pagina rămâne fără sondaj", C["ua_ext"]["src"], e)
+            levels = []
+    meta = {"format": FORMAT, "model": MODEL, "run": run, "hours": steps, "pint": pint, "levels": levels,
             "grid": {"w": CW, "h": CH, "lon0": LON0, "lat0": LAT0, "dlon": DLON, "dlat": DLAT},
             "ua_step": UA_STEP, "mg": {"step": MG_STEP, "tile": MG_TILE},
             "parts": ([{"to": EXT["from_h"] - 1, "name": "%s %s" % (C["title"], C["native"])},
@@ -976,11 +1049,81 @@ def update(force):
              len(steps), time.time() - t0, STATS["req"], STATS["bytes"] / 1e6, size / 1e6)
 
 
+# ---------------- rulările intermediare, pentru prognoza radar 0–6 h ----------------
+# Paginile de model rămân pe rulările lungi de 00 și 12 UTC. Rulările dintre ele (ICON-EU la 3 ore, ECMWF și ALADIN
+# la 06/18 UTC) sunt mai proaspete: le citim doar pentru primele SHORT_MAX_H ore, în scurt/<rulare>/ (nepublicat),
+# ca radarul să îmbine mereu cele mai noi prognoze (ansamblu decalat în timp, Hoffman & Kalnay 1983).
+SHORT_DIR = os.path.join(HERE, "scurt")
+SHORT_MAX_H = 18
+
+
+def _latest_any():
+    """cea mai nouă rulare de la sursă, de orice oră"""
+    j = json.loads(http(S3 + "latest.json"))
+    ref = datetime.strptime(j["reference_time"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    valid = [datetime.strptime(v, "%Y-%m-%dT%H:%MZ").replace(tzinfo=timezone.utc) for v in j["valid_times"]]
+    return ref, valid, j.get("completed", True)
+
+
+def update_short():
+    ref, valid, completed = _latest_any()
+    if ref.hour in RUN_HOURS:
+        return
+    g = globals()
+    names = ["latest_run", "STEPS", "DATA", "KEEP_RUNS", "write_meteograms"] + [n for n in ("EXT", "write_ua_ext") if n in g]
+    saved = {n: g[n] for n in names}
+    try:
+        g["latest_run"] = lambda: (ref, valid, completed)
+        g["STEPS"] = [s for s in saved["STEPS"] if s <= SHORT_MAX_H]
+        g["DATA"] = SHORT_DIR
+        g["KEEP_RUNS"] = 2
+        g["write_meteograms"] = lambda *a, **k: None
+        if "EXT" in g:
+            g["EXT"] = None
+        if "write_ua_ext" in g:
+            g["write_ua_ext"] = lambda *a, **k: []
+        log.info("rularea intermediară %s (pentru radar, primele %d ore)", ref.strftime("%Y%m%d%H"), SHORT_MAX_H)
+        update(False)
+    finally:
+        g.update(saved)
+
+
+def ua_ext_refresh():
+    """setul cu niveluri de presiune (IFS 0,25°) apare la sursă de obicei după cel de 9 km: dacă rularea curentă a fost
+       scrisă fără niveluri, se completează când apar (fără a reface restul) — pagina primește sondajul"""
+    if not C.get("ua_ext"):
+        return
+    meta = current_meta()
+    if not meta or meta.get("levels"):
+        return
+    run = str(meta["run"]); ref = datetime.strptime(run, "%Y%m%d%H").replace(tzinfo=timezone.utc)
+    d = os.path.join(DATA, run)
+    try:
+        lv = write_ua_ext(d, ref, meta["hours"])
+    except Exception as e:
+        log.info("nivelurile de presiune pentru rularea %s încă nu sunt disponibile (%s); se reîncearcă la ora următoare", run, e)
+        return
+    meta["levels"] = lv
+    meta["updated"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with open(os.path.join(d, "meta.js"), "w", encoding="utf-8") as fh:
+        fh.write("window.ALARO_META=" + json.dumps(meta) + ";\n")
+    hist_index()
+    log.info("rularea %s: nivelurile de presiune completate (sondaj disponibil)", run)
+
+
 def main():
     force = "--force" in sys.argv
     try:
         update(force)
     finally:
+        try:
+            ua_ext_refresh()
+        except Exception:
+            log.exception("completarea nivelurilor de presiune a eșuat")
+        try:
+            update_short()
+        except Exception:
+            log.exception("rularea intermediară (pentru radar) a eșuat")
         try:
             publish("--publica" in sys.argv)
         except Exception:
