@@ -748,7 +748,7 @@ function drawMeteogram(hover){if(!mgData)return;const dpr=window.devicePixelRati
    if(OROG){const st=+document.getElementById('mgsub').textContent.match(/altitudine relief (\d+)/)?.[1]||0;if(st){c.strokeStyle='rgba(166,140,100,.8)';c.setLineDash([3,3]);c.beginPath();c.moveTo(L,yy(st));c.lineTo(Wc-R,yy(st));c.stroke();c.setLineDash([]);c.fillStyle='#a68c64';c.fillText('teren',Wc-R-40,yy(st)-8)}}}
   y+=h+GAP}
  if(hover!=null){const n=hover;const x=X(HOURS[n]);c.strokeStyle='rgba(230,236,239,.6)';c.beginPath();c.moveTo(x,TOP-4);c.lineTo(x,Hc-14);c.stroke();
-  const iv=PINT[n][1]-PINT[n][0];mgread.textContent=fmt.format(validAt(HOURS[n]))+' · '+dc(D.t[n],1)+'°C (rouă '+dc(D.td[n],1)+', resimțită '+dc(D.ta[n],1)+') · '+dc(D.pr[n],1)+' mm/'+iv+'h · vânt '+dirOf(D.u[n],D.v[n])+' '+Math.round(D.w[n])+', rafale '+Math.round(D.g[n])+' km/h · '+dc(D.p[n],1)+' hPa · nori '+Math.round(D.c[n])+'%'+(D.frz?' · 0°C la '+Math.round(D.frz[n])+' m':'')}
+  const iv=PINT[n][1]-PINT[n][0];mgread.textContent=fmt.format(validAt(HOURS[n]))+' · '+dc(D.t[n],1)+' °C (rouă '+dc(D.td[n],1)+', resimțită '+dc(D.ta[n],1)+') · '+dc(D.pr[n],1)+' mm/'+iv+'h · vânt '+dirOf(D.u[n],D.v[n])+' '+Math.round(D.w[n])+', rafale '+Math.round(D.g[n])+' km/h · '+dc(D.p[n],1)+' hPa · nori '+Math.round(D.c[n])+'%'+(D.frz?' · 0 °C la '+Math.round(D.frz[n])+' m':'')}
  else mgread.textContent='Treci cu mouse-ul peste grafic pentru valorile fiecărei ore.'}
 function niceStep(x){const p=Math.pow(10,Math.floor(Math.log10(x||1)));const m=x/p;return (m<1.5?1:m<3?2:m<7?5:10)*p}
 function niceCeil(x){const s=niceStep(x/4);return Math.ceil(x/s)*s}
